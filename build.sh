@@ -6,7 +6,8 @@
 # Run on: DGX Spark GB10 (ARM64/aarch64)
 #
 # Usage: ./build.sh [version] [--force] [--existing-torch]
-#   version: vLLM version tag (default: $DEFAULT_VLLM_VERSION)
+#   version: vLLM version tag, or the full hash of a commit of vLLM's main
+#       branch (default: $DEFAULT_VLLM_VERSION)
 #   --force: rebuild all components from scratch
 #   --existing-torch: build against the PyTorch already installed in this
 #       environment instead of installing PyTorch from PyTorch's CUDA index;
@@ -22,7 +23,7 @@
 
 set -euo pipefail
 
-DEFAULT_VLLM_VERSION="v0.23.0"
+DEFAULT_VLLM_VERSION="5799338f25e53178765f3878425e29b81eedd6ad"
 
 VLLM_VERSION="$DEFAULT_VLLM_VERSION"
 FORCE_REBUILD=false
@@ -43,7 +44,7 @@ DIST_DIR="${SCRIPT_DIR}/dist"
 echo "=== Building vLLM ${VLLM_VERSION} wheel for DGX Spark GB10 ==="
 echo "Build directory: ${BUILD_DIR}"
 echo "Output: ${DIST_DIR}"
-echo "PyTorch: $([ "$EXISTING_TORCH" = true ] && echo "the environment's" || echo "2.11.0 from PyTorch's CUDA 13.0 index")"
+echo "PyTorch: $([ "$EXISTING_TORCH" = true ] && echo "the environment's" || echo "the version vLLM ${VLLM_VERSION} pins, from PyTorch's CUDA 13.0 index")"
 echo ""
 
 ARCH="$(uname -m)"
@@ -126,12 +127,31 @@ fi
 echo "GPU architectures: ${TORCH_CUDA_ARCH_LIST}"
 export VLLM_TARGET_DEVICE=cuda
 
-# PyTorch version matching vLLM's requirements
-PYTORCH_VERSION="2.11.0"
+# The PyTorch each vLLM release pins (its requirements' torch==); the wheel is
+# built against it, and vllm-base installs the same version. With
+# --existing-torch the environment's PyTorch must be of the same minor
+# version: NVIDIA's container for it is chosen by that (26.03 has 2.11,
+# 26.06/26.07 2.13, 26.08/26.09 2.14).
+case "${VLLM_VERSION}" in
+    v0.22.1|v0.23.0) PYTORCH_VERSION="2.11.0" ;;
+    v0.31.0|v0.32.0) PYTORCH_VERSION="2.13.0" ;;
+    v0.35.0) PYTORCH_VERSION="2.14.0" ;;
+    # main after Qwen 4 (qwen4_moe, #71659): the commit vllm-base serves
+    5799338f25e53178765f3878425e29b81eedd6ad) PYTORCH_VERSION="2.14.0" ;;
+    *)
+        echo "ERROR: no PyTorch version recorded for vLLM ${VLLM_VERSION}; add it to build.sh (vLLM's torch== requirement)"
+        exit 1
+        ;;
+esac
+PYTORCH_MINOR="${PYTORCH_VERSION%.*}"
 if [ "$EXISTING_TORCH" = true ]; then
     echo ""
     echo "=== Using the environment's PyTorch ==="
     python -c "import torch; print(f'PyTorch {torch.__version__}, CUDA {torch.version.cuda}')"
+    if ! python -c "import torch; assert torch.__version__.startswith('${PYTORCH_MINOR}.')"; then
+        echo "ERROR: vLLM ${VLLM_VERSION} pins PyTorch ${PYTORCH_VERSION}; this environment's PyTorch is another minor version. Use the NVIDIA container that ships PyTorch ${PYTORCH_MINOR}."
+        exit 1
+    fi
 elif python -c "import torch; assert torch.__version__.startswith('${PYTORCH_VERSION}')" 2>/dev/null && [ "$FORCE_REBUILD" = false ]; then
     echo ""
     echo "=== PyTorch ${PYTORCH_VERSION}+cu130 already installed, skipping ==="
@@ -164,9 +184,18 @@ echo "=== Cloning vLLM ${VLLM_VERSION} ==="
 if [ -d "${BUILD_DIR}/vllm" ]; then
     rm -rf "${BUILD_DIR}/vllm"
 fi
-git clone --depth 1 --branch "${VLLM_VERSION}" \
-    https://github.com/vllm-project/vllm.git
-cd vllm
+if [[ "${VLLM_VERSION}" =~ ^[0-9a-f]{40}$ ]]; then
+    # A commit of vLLM's main branch, for a model no release serves yet. The
+    # history and tags are fetched so that setuptools-scm gives the wheel the
+    # same version string as vLLM's own wheel of that commit.
+    git clone --filter=blob:none https://github.com/vllm-project/vllm.git
+    cd vllm
+    git checkout --detach "${VLLM_VERSION}"
+else
+    git clone --depth 1 --branch "${VLLM_VERSION}" \
+        https://github.com/vllm-project/vllm.git
+    cd vllm
+fi
 
 # No patches needed for sm_121 — support is upstream since v0.19.0 (PR #38126).
 # A PyTorch build without register_opaque_type's hoist keyword gets vLLM's
@@ -201,12 +230,22 @@ elif [ -f requirements/build/cuda.txt ]; then
     pip install -r requirements/build/cuda.txt
 fi
 
+# One compile job per free core, and no more jobs than the free memory holds
+# at about 6 GB each (nvcc on vLLM's kernels): on a DGX Spark the memory is
+# shared with the GPU and with everything else running on the node.
 TOTAL_CORES=$(nproc)
-MAX_JOBS=$(( TOTAL_CORES > 4 ? TOTAL_CORES - 2 : TOTAL_CORES ))
+CORE_JOBS=$(( TOTAL_CORES > 4 ? TOTAL_CORES - 2 : TOTAL_CORES ))
+AVAILABLE_GB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
+MEMORY_JOBS=$(( AVAILABLE_GB / 6 ))
+if [ "${MEMORY_JOBS}" -lt 1 ]; then
+    echo "ERROR: ${AVAILABLE_GB} GB of memory available; a build needs at least 6 GB"
+    exit 1
+fi
+MAX_JOBS=$(( CORE_JOBS < MEMORY_JOBS ? CORE_JOBS : MEMORY_JOBS ))
 export MAX_JOBS
 
 echo ""
-echo "=== Building wheel (MAX_JOBS=${MAX_JOBS}, ~1-2 hours) ==="
+echo "=== Building wheel (MAX_JOBS=${MAX_JOBS}: ${TOTAL_CORES} cores, ${AVAILABLE_GB} GB available; ~1-2 hours) ==="
 pip wheel --no-build-isolation --no-deps --wheel-dir "${DIST_DIR}" .
 
 echo ""
