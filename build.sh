@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-DEFAULT_VLLM_VERSION="v0.23.0"
+DEFAULT_VLLM_VERSION="v0.31.0"
 
 VLLM_VERSION="${1:-$DEFAULT_VLLM_VERSION}"
 if [ "$VLLM_VERSION" = "--force" ]; then
@@ -87,8 +87,16 @@ export LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
 export TORCH_CUDA_ARCH_LIST="12.1a"
 export VLLM_TARGET_DEVICE=cuda
 
-# PyTorch version matching vLLM's requirements
-PYTORCH_VERSION="2.11.0"
+# The PyTorch each vLLM release pins (its requirements' torch==); the wheel is
+# built against it, and vllm-base installs the same version.
+case "${VLLM_VERSION}" in
+    v0.23.0) PYTORCH_VERSION="2.11.0" ;;
+    v0.31.0) PYTORCH_VERSION="2.13.0" ;;
+    *)
+        echo "ERROR: no PyTorch version recorded for vLLM ${VLLM_VERSION}; add it to build.sh (vLLM's torch== requirement)"
+        exit 1
+        ;;
+esac
 if python -c "import torch; assert torch.__version__.startswith('${PYTORCH_VERSION}')" 2>/dev/null && [ "$FORCE_REBUILD" = false ]; then
     echo ""
     echo "=== PyTorch ${PYTORCH_VERSION}+cu130 already installed, skipping ==="
@@ -136,12 +144,22 @@ elif [ -f requirements/build/cuda.txt ]; then
     pip install -r requirements/build/cuda.txt
 fi
 
+# One compile job per free core, and no more jobs than the free memory holds
+# at about 6 GB each (nvcc on vLLM's kernels): on a DGX Spark the memory is
+# shared with the GPU and with everything else running on the node.
 TOTAL_CORES=$(nproc)
-MAX_JOBS=$(( TOTAL_CORES > 4 ? TOTAL_CORES - 2 : TOTAL_CORES ))
+CORE_JOBS=$(( TOTAL_CORES > 4 ? TOTAL_CORES - 2 : TOTAL_CORES ))
+AVAILABLE_GB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
+MEMORY_JOBS=$(( AVAILABLE_GB / 6 ))
+if [ "${MEMORY_JOBS}" -lt 1 ]; then
+    echo "ERROR: ${AVAILABLE_GB} GB of memory available; a build needs at least 6 GB"
+    exit 1
+fi
+MAX_JOBS=$(( CORE_JOBS < MEMORY_JOBS ? CORE_JOBS : MEMORY_JOBS ))
 export MAX_JOBS
 
 echo ""
-echo "=== Building wheel (MAX_JOBS=${MAX_JOBS}, ~1-2 hours) ==="
+echo "=== Building wheel (MAX_JOBS=${MAX_JOBS}: ${TOTAL_CORES} cores, ${AVAILABLE_GB} GB available; ~1-2 hours) ==="
 pip wheel --no-build-isolation --no-deps --wheel-dir "${DIST_DIR}" .
 
 echo ""
