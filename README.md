@@ -55,22 +55,33 @@ Since v0.19.0, vLLM has native sm_121 support ([PR #38126](https://github.com/vl
 `build.sh` must run on arm64 (aarch64). It installs system packages with `sudo apt-get` and installs `uv` if it is missing.
 
 ```bash
-# Default version (v0.23.0)
+# Default version (DEFAULT_VLLM_VERSION in build.sh)
 ./build.sh
 
 # Specific version
 ./build.sh v0.23.0
 
+# A commit of vLLM's main branch, for a model no release serves yet:
+# the full 40-character hash
+./build.sh 5799338f25e53178765f3878425e29b81eedd6ad
+
 # Force rebuild everything
 ./build.sh v0.23.0 --force
 
-# Against the PyTorch already installed, inside NVIDIA's PyTorch container:
-# a clone of this repository mounted at /work, the wheel lands in ./dist
-docker run --rm --gpus all -v "$PWD:/work" -w /work nvcr.io/nvidia/pytorch:26.03-py3 \
+# Against the PyTorch already installed, inside NVIDIA's PyTorch container,
+# with Podman: a clone of this repository mounted at /work, the wheel lands
+# in ./dist. On a Thinkube cluster the container comes from the cluster's
+# Harbor mirror (registry.<domain>/library/pytorch:<tag>).
+podman run --rm --device management.nvidia.com/gpu=all -v "$PWD:/work:Z" -w /work \
+    registry.<domain>/library/pytorch:26.03-py3 \
     bash build.sh v0.22.1 --existing-torch
 ```
 
-The GPU is needed only for the import check at the end of the build: with Docker, `docker run --gpus all ...` and the NVIDIA runtime, as on DGX OS; with Podman, `--device nvidia.com/gpu=all` once `nvidia-ctk cdi generate` has written the device spec. `--existing-torch` builds on the PyTorch of the environment it runs in instead of installing one: for NVIDIA's PyTorch containers, whose PyTorch is a build of its own, so that the wheel imports there. It installs no system packages (the container has the compilers), uses the container's CUDA toolkit, and when that PyTorch lacks `register_opaque_type`'s `hoist` keyword it patches vLLM's one call to it and writes the diff beside the wheel. Such a release is tagged with the container's release after the vLLM version, `v0.22.1-nv26.03`, and holds one wheel per architecture: the same command on an amd64 machine builds the x86-64 wheel for the GPUs of the container's `TORCH_CUDA_ARCH_LIST` (7.5 to 12.0+PTX in NVIDIA's), or Ampere to Blackwell where none is set; on arm64 the wheel is always for the GB10.
+Thinkube builds containers with Podman only; Docker is not supported, even on a machine that has it installed, such as DGX OS.
+
+The container is chosen by its PyTorch: its minor version must be the one the vLLM version pins (`torch==` in vLLM's `requirements/cuda.txt`), and `build.sh` stops when it is not. NVIDIA 26.03 has PyTorch 2.11, 26.06 and 26.07 have 2.13, 26.08 and 26.09 have 2.14.
+
+The GPU is needed only for the import check at the end of the build: Podman gives it with `--device management.nvidia.com/gpu=all`, the device spec `/var/run/cdi/management.nvidia.com-gpu.yaml` (CDI 0.5.0) on a Thinkube node. Not `nvidia.com/gpu=all`: the GPU operator's `/var/run/cdi/nvidia.yaml` is CDI 0.7.0, and Podman 4.9 refuses it ("unknown field \"additionalGids\""). `--existing-torch` builds on the PyTorch of the environment it runs in instead of installing one: for NVIDIA's PyTorch containers, whose PyTorch is a build of its own, so that the wheel imports there. It installs no system packages (the container has the compilers), uses the container's CUDA toolkit, and when that PyTorch lacks `register_opaque_type`'s `hoist` keyword it patches vLLM's one call to it and writes the diff beside the wheel. Such a release is tagged with the container's release after the vLLM version, `v0.22.1-nv26.03`, and holds one wheel per architecture: the same command on an amd64 machine builds the x86-64 wheel for the GPUs of the container's `TORCH_CUDA_ARCH_LIST` (7.5 to 12.0+PTX in NVIDIA's), or Ampere to Blackwell where none is set; on arm64 the wheel is always for the GB10.
 
 The build takes ~1-2 hours. Output goes to `./dist/`: the wheel and `checksums.txt`. The work directory is `/tmp/tk-vllm-build`.
 
