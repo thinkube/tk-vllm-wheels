@@ -62,7 +62,19 @@ mkdir -p "${BUILD_DIR}" "${DIST_DIR}"
 cd "${BUILD_DIR}"
 
 # System dependencies: on a machine of your own. In a container that already
-# holds the compilers (--existing-torch), nothing is installed.
+# holds the compilers (--existing-torch), only what NVIDIA's PyTorch container
+# lacks: elfutils' libdwfl headers, which DeepGEMM's deep_jit includes (vLLM's
+# own build image installs elfutils-devel).
+if [ "$EXISTING_TORCH" = true ] && [ ! -f /usr/include/elfutils/libdwfl.h ]; then
+    echo ""
+    echo "=== Installing libdw-dev (elfutils/libdwfl.h, for DeepGEMM) ==="
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "ERROR: elfutils/libdwfl.h is missing and this build does not run as root; install libdw-dev in the container"
+        exit 1
+    fi
+    apt-get update
+    apt-get install -y --no-install-recommends libdw-dev
+fi
 if [ "$EXISTING_TORCH" = false ]; then
     echo ""
     echo "=== Installing system dependencies ==="
@@ -76,6 +88,7 @@ if [ "$EXISTING_TORCH" = false ]; then
         build-essential \
         ninja-build \
         cmake \
+        libdw-dev \
         wget \
         curl
 fi
@@ -223,11 +236,41 @@ fi
 
 echo ""
 echo "=== Preparing build ==="
-python use_existing_torch.py
+# The script that removes vLLM's torch pin: at the top of the tree before
+# vLLM #58572, under tools/ after it.
+if [ -f tools/use_existing_torch.py ]; then
+    python tools/use_existing_torch.py
+elif [ -f use_existing_torch.py ]; then
+    python use_existing_torch.py
+else
+    echo "ERROR: vLLM ${VLLM_VERSION} has no use_existing_torch.py at the top of the tree or under tools/"
+    exit 1
+fi
 if [ -f requirements/build.txt ]; then
     pip install -r requirements/build.txt
 elif [ -f requirements/build/cuda.txt ]; then
     pip install -r requirements/build/cuda.txt
+fi
+
+# vLLM with a Rust frontend (setuptools-rust in its build requirements)
+# compiles it with the toolchain its rust-toolchain.toml names. NVIDIA's
+# PyTorch containers have no Rust, so rustup installs that toolchain.
+if [ -f rust/rust-toolchain.toml ] || [ -f rust-toolchain.toml ]; then
+    TOOLCHAIN_FILE="$( [ -f rust/rust-toolchain.toml ] && echo rust/rust-toolchain.toml || echo rust-toolchain.toml )"
+    RUST_CHANNEL="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "${TOOLCHAIN_FILE}")"
+    if [ -z "${RUST_CHANNEL}" ]; then
+        echo "ERROR: ${TOOLCHAIN_FILE} names no channel"
+        exit 1
+    fi
+    export PATH="$HOME/.cargo/bin:$PATH"
+    if ! rustup toolchain list 2>/dev/null | grep -q "^${RUST_CHANNEL}"; then
+        echo ""
+        echo "=== Installing Rust ${RUST_CHANNEL} (${TOOLCHAIN_FILE}) ==="
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain "${RUST_CHANNEL}"
+    fi
+    rustup default "${RUST_CHANNEL}"
+    cargo --version
 fi
 
 # One compile job per free core, and no more jobs than the free memory holds
@@ -252,7 +295,7 @@ echo ""
 echo "=== Checking the wheel imports on this PyTorch ==="
 pip install --no-deps "${DIST_DIR}"/vllm-*.whl
 # from outside the source tree, so that the installed wheel is what imports
-(cd / && python -c "import torch, vllm, vllm._C; print(f'vllm {vllm.__version__} imports on PyTorch {torch.__version__}')")
+(cd / && python "${SCRIPT_DIR}/tools/check_wheel_import.py")
 
 echo ""
 echo "=== Generating checksums ==="
