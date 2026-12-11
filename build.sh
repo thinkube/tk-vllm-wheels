@@ -234,6 +234,36 @@ EOF
     git diff > "${DIST_DIR}/patch-hoist.diff"
 fi
 
+# vLLM's FlashAttention 2 is compiled for "8.0+PTX" whatever the GPU list: sm_80
+# code, which runs on sm_8x, and PTX for the rest. On the GB10 that PTX must be
+# compiled by the driver, and a 580 driver refuses PTX from a newer CUDA
+# ("the provided PTX was compiled with an unsupported toolchain"). The commit
+# vLLM pins is cloned and its FA2 list given 12.0 as well: sm_120 code runs on
+# the GB10's sm_121. The build uses that clone (VLLM_FLASH_ATTN_SRC_DIR).
+FA_CMAKE=cmake/external_projects/vllm_flash_attn.cmake
+FA_TAG="$(sed -n 's/^ *GIT_TAG *\([0-9a-f]\{40\}\).*/\1/p' "${FA_CMAKE}")"
+if [ -z "${FA_TAG}" ]; then
+    echo "ERROR: ${FA_CMAKE} pins no FlashAttention commit (GIT_TAG)"
+    exit 1
+fi
+echo ""
+echo "=== FlashAttention ${FA_TAG}: FA2 compiled for 8.0 and 12.0 ==="
+rm -rf "${BUILD_DIR}/flash-attention"
+git clone --filter=blob:none https://github.com/vllm-project/flash-attention.git "${BUILD_DIR}/flash-attention"
+git -C "${BUILD_DIR}/flash-attention" checkout --detach "${FA_TAG}"
+git -C "${BUILD_DIR}/flash-attention" submodule update --init --recursive --depth 1
+python - "${BUILD_DIR}/flash-attention/CMakeLists.txt" <<'EOF'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+old = 'cuda_archs_loose_intersection(FA2_ARCHS "8.0+PTX" "${CUDA_ARCHS}")'
+new = 'cuda_archs_loose_intersection(FA2_ARCHS "8.0;12.0+PTX" "${CUDA_ARCHS}")'
+assert s.count(old) == 1, f"{path}: the FA2 architecture list is not where this patch expects it"
+open(path, "w").write(s.replace(old, new))
+EOF
+git -C "${BUILD_DIR}/flash-attention" diff > "${DIST_DIR}/patch-fa2-sm120.diff"
+export VLLM_FLASH_ATTN_SRC_DIR="${BUILD_DIR}/flash-attention"
+
 echo ""
 echo "=== Preparing build ==="
 # The script that removes vLLM's torch pin: at the top of the tree before
@@ -296,6 +326,7 @@ echo "=== Checking the wheel imports on this PyTorch ==="
 pip install --no-deps "${DIST_DIR}"/vllm-*.whl
 # from outside the source tree, so that the installed wheel is what imports
 (cd / && python "${SCRIPT_DIR}/tools/check_wheel_import.py")
+(cd / && python "${SCRIPT_DIR}/tools/check_fa2.py")
 
 echo ""
 echo "=== Generating checksums ==="

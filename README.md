@@ -23,6 +23,7 @@ Standalone use is not supported. The wheels are built and tested only as part of
 
 | Release | vLLM | PyTorch | CUDA | Patches |
 |---------|------|---------|------|---------|
+| v0.35.0rc1.dev559-g5799338f2-cu130 (arm64 and amd64 wheels) | vLLM main at 5799338f2 (version string 0.35.0rc1.dev559+g5799338f2), the commit `vllm-base` serves; built with `--existing-torch` in the `vllm-base` image itself (CUDA 13.0 devel, PyTorch 2.14.0 from PyTorch's CUDA 13.0 index); arm64 for the GB10 (12.1a), amd64 for Ampere to Blackwell | 2.14.0 (PyTorch's cu130 build) | 13.0 | FlashAttention 2 compiled for 8.0 and 12.0 instead of 8.0+PTX (`patch-fa2-sm120.diff` in the release): vLLM's own wheel has FA2 for sm_80 only, and on the GB10 a 580 driver refuses its PTX ("the provided PTX was compiled with an unsupported toolchain"), which breaks vision encoders and the FLASH_ATTN backend. For `vllm-base` and for training environments on the same PyTorch |
 | v0.35.0rc1.dev559-g5799338f2-nv26.09 (arm64 and amd64 wheels) | vLLM main at 5799338f2 (version string 0.35.0rc1.dev559+g5799338f2), the commit `vllm-base` serves, for Qwen 4 (`qwen4_moe`, vLLM #71659), which no release has yet; built with `--existing-torch` on `nvcr.io/nvidia/pytorch:26.09-py3`; the amd64 wheel compiled for the container's GPU list, 7.5 to 12.0+PTX | 2.14.0a0 (NVIDIA's build, nv26.09) | 13.4 | None. Needs `libdw-dev` (DeepGEMM) and Rust 1.95 (vLLM's Rust frontend) in the container, which `build.sh` installs. For training environments on NVIDIA's 26.09 container |
 | v0.22.1-nv26.03 (arm64 and amd64 wheels) | 0.22.1 (version string 0.22.2.dev0), built with `--existing-torch` on `nvcr.io/nvidia/pytorch:26.03-py3`; the amd64 wheel compiled for the container's GPU list, 7.5 to 12.0+PTX | 2.11.0a0 (NVIDIA's build, nv26.3) | 13.2 | `register_opaque_type` called without `hoist` where that PyTorch has no such keyword (`patch-hoist.diff` in the release). For training environments on NVIDIA's container, such as Meep²'s; the wheel of v0.23.0 does not import there. 0.22.1 is the newest vLLM that builds on this PyTorch: 0.23 needs `torch::stable::Tensor::layout` (`csrc/libtorch_stable/cuda_view.cu`), which it lacks |
 | v0.23.0 | 0.23.0 (upstream commit 0fc695fc6; version string 0.23.1.dev0) | 2.11.0 | 13.0 | None (sm_121 upstream). DFlash, NVFP4 and `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` present |
@@ -47,7 +48,7 @@ Since v0.19.0, vLLM has native sm_121 support ([PR #38126](https://github.com/vl
 | VLLM_TARGET_DEVICE | cuda |
 | MAX_JOBS | number of cores minus 2 (all cores when there are 4 or fewer) |
 
-`build.sh` runs vLLM's `use_existing_torch.py`, so the wheel is built against the installed PyTorch, and builds with `pip wheel --no-build-isolation --no-deps`.
+`build.sh` builds vLLM's FlashAttention from a clone of the commit vLLM pins, with FA2 compiled for 8.0 and 12.0 (sm_120 code runs on the GB10's sm_121), and checks at the end that one FA2 call runs on the build machine's GPU (`tools/check_fa2.py`). It runs vLLM's `use_existing_torch.py`, so the wheel is built against the installed PyTorch, and builds with `pip wheel --no-build-isolation --no-deps`.
 
 ## Working on it
 
